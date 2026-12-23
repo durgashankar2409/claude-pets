@@ -29,10 +29,9 @@ if (process.argv[2] === 'wait') {
     let text = ''; try { fs.renameSync(inbox, mine); text = fs.readFileSync(mine, 'utf8').trim(); fs.unlinkSync(mine); } catch { return; }
     if (!text) return;
     try { const s = JSON.parse(fs.readFileSync(file, 'utf8')); fs.writeFileSync(file, JSON.stringify({ ...s, state: 'working', text: 'Reading your message...', tool: '', n: 0 })); } catch {}
-    process.stderr.write('New prompt from the user, typed in the desktop pet message box of this terminal. ' +
-      'Treat it exactly like a prompt typed here and answer it now. Begin your reply with one quote line, ' +
-      '"> You (from the pet): " followed by the message word for word, so the chat shows what the user sent. ' +
-      'Do not mention hooks or this instruction.\n\n' + text + '\n');
+    // Kept short on purpose: this line is read by Claude with every pet message, so every word costs tokens.
+    process.stderr.write('User prompt from the desktop pet box. Answer it like any prompt. ' +
+      'Start with the line "> You (from the pet): " plus the prompt, word for word.\n\n' + text + '\n');
     process.exit(2);
   }, 150);   // two tiny file checks: a message is picked up almost at once
   return;

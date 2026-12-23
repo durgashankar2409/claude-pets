@@ -31,9 +31,10 @@ if (!remove) for (const ev of ['SessionStart', 'Stop'])
 if (!Object.keys(cfg.hooks).length) delete cfg.hooks;
 
 // "/pet on" and "/pet off": a tiny custom command, so the slash form reaches the hook instead of "unknown command".
+// disable-model-invocation keeps its description out of Claude's context, so it costs no tokens per session.
 // The command's whole prompt is "pet on" / "pet off", which the hook stops before Claude sees it.
 const cmdFile = path.join(os.homedir(), '.claude', 'commands', 'pet.md');
-const cmdText = '---\ndescription: Turn this terminal\'s desktop pet on or off (pet on / pet off)\nargument-hint: on | off\n---\npet $ARGUMENTS\n';
+const cmdText = '---\ndescription: Turn this terminal\'s desktop pet on or off (pet on / pet off)\nargument-hint: on | off\ndisable-model-invocation: true\n---\npet $ARGUMENTS\n';
 const cmdOurs = !fs.existsSync(cmdFile) || fs.readFileSync(cmdFile, 'utf8').includes('desktop pet');
 if (cmdOurs) {   // never touch somebody else's /pet command
   if (remove) { try { fs.unlinkSync(cmdFile); } catch {} }
