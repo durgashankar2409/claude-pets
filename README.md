@@ -20,7 +20,7 @@ You need Windows 10 or 11, [Claude Code](https://claude.com/claude-code) and [No
 
 ## What the pet does
 
-- A speech bubble shows what Claude is doing, and its reply when it finishes.
+- A speech bubble shows what Claude is doing, and a 2 to 3 line summary of its reply when it finishes (made locally, zero tokens).
 - It works on a laptop, reads a book when Claude reads files, and uses a magnifier when Claude searches.
 - It turns **red** when that terminal needs your answer.
 - It throws confetti after a big task, and falls asleep when nothing happens for 5 minutes.

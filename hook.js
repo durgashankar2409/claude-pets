@@ -58,6 +58,24 @@ if (s.pid === undefined && ev !== 'PreToolUse') {
 }
 
 const one = t => String(t || '').replace(/\s+/g, ' ').trim().slice(0, 320);
+// The bubble shows a short summary, not the whole reply: the reply's opening
+// sentences (replies lead with the result), ending with the question when Claude asks one. It is made here from
+// the text, so it costs no tokens.
+const summary = t => {
+  const lines = String(t || '').replace(/```[\s\S]*?```/g, ' ').split('\n').map(l => l.trim())
+    .filter(l => l && !/^(\||#|[-=*_]{3,}$|\*\*[^*]+\*\*:?$)/.test(l))   // no table rows, headings, rules or bold-only titles
+    .map(l => l.replace(/^(>|[-*+]|\d+[.)])\s+/, '').replace(/[*`]+/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1'));
+  const parts = lines.join(' ').split(/(?<=[.!?])\s+/).filter(Boolean);
+  if (!parts.length) return '';
+  // 2 to 3 bubble lines is about 110 letters: whole sentences from the start while they fit.
+  const max = 110, last = parts[parts.length - 1];
+  const fit = s => s.length <= max ? s : s.slice(0, max - 3).replace(/\s+\S*$/, '') + '...';
+  if (/\?$/.test(last)) return parts.length > 1 && (parts[0] + ' ' + last).length <= max ? parts[0] + ' ' + last : fit(last);   // the question matters most
+  let s = parts[0], i = 1;
+  for (; i < parts.length && (s + ' ' + parts[i]).length <= max; i++) s += ' ' + parts[i];
+  if (s.length < 60 && parts[i]) s += ' ' + parts[i];   // still under two lines: start the next sentence and cut it
+  return fit(s);
+};
 const lastReply = () => {
   try {
     const lines = fs.readFileSync(d.transcript_path, 'utf8').trim().split('\n');
@@ -82,8 +100,7 @@ const [state, text] = {
   PostToolUse: ['working', keep[1]],   // a permission was answered: back to normal colour
   PostToolUseFailure: d.is_interrupt ? keep : ['error', one(`Oops, ${d.tool_name} failed. Trying again...`)],
   Notification: idleNote ? keep : ['waiting', one(d.message) || 'Needs you'],
-  // The reply is shown as plain talk: markdown marks (bold, code, headings, table bars) are dropped.
-  Stop: [/\?$/.test(reply) ? 'waiting' : 'done', one(reply.replace(/[*`#|]+|-{3,}/g, ' ')) || 'Done'],
+  Stop: [/\?$/.test(reply) ? 'waiting' : 'done', summary(reply) || 'Done'],
 }[ev] || keep;
 
 // "pet off" / "pet on" typed as the whole prompt: switch this terminal's pet and stop the prompt before it reaches Claude.
