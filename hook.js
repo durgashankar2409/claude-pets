@@ -62,7 +62,7 @@ const one = t => String(t || '').replace(/\s+/g, ' ').trim().slice(0, 320);
 // the text, so it costs no tokens.
 const summary = t => {
   const lines = String(t || '').replace(/```[\s\S]*?```/g, ' ').split('\n').map(l => l.trim())
-    .filter(l => l && !/^(\||#|[-=*_]{3,}$|\*\*[^*]+\*\*:?$)/.test(l))   // no table rows, headings, rules or bold-only titles
+    .filter(l => l && !/^(\||#|[-=*_]{3,}$|\*\*[^*]+\*\*:?$|> You \(from the pet\):)/.test(l))   // no table rows, headings, rules, bold-only titles or the echo of a pet message
     .map(l => l.replace(/^(>|[-*+]|\d+[.)])\s+/, '').replace(/[*`]+/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1'));
   const parts = lines.join(' ').split(/(?<=[.!?])\s+/).filter(Boolean);
   if (!parts.length) return '';
