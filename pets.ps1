@@ -334,7 +334,7 @@ function Sync-Pets {
             $script:slow[$id] = $i
         }
         $offFile = [IO.Path]::ChangeExtension($f, '.off')   # "pet off" typed in that terminal, or its X clicked
-        if ($i.dead) { Remove-Item $f, $offFile -ErrorAction SilentlyContinue; $script:cache.Remove($id); $script:slow.Remove($id); continue }
+        if ($i.dead) { Remove-Item $f, $offFile, ([IO.Path]::ChangeExtension($f, '.wait')), ([IO.Path]::ChangeExtension($f, '.inbox')) -ErrorAction SilentlyContinue; $script:cache.Remove($id); $script:slow.Remove($id); continue }
         if (![object]::ReferenceEquals($c.i, $i)) { $s | Add-Member name $i.name -Force; $s | Add-Member hwnd $i.hwnd -Force; $c.i = $i }
         if (![IO.File]::Exists($offFile)) { $live[$id] = $s }
     }
