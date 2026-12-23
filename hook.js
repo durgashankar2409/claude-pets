@@ -13,11 +13,22 @@ const offFile = path.join(dir, d.session_id + '.off');
 const inbox = path.join(dir, d.session_id + '.inbox'), mark = path.join(dir, d.session_id + '.wait');
 const ev = d.hook_event_name;
 
-// "node hook.js wait" (an asyncRewake hook on SessionStart and Stop): sits quietly in the background and, when a
-// message arrives, ends with exit code 2. Claude Code then wakes this session, even an idle one, and shows it the text.
+// "node hook.js wait" (an asyncRewake hook on SessionStart and Stop): sits quietly in the background and hands each
+// message from the pet's box to this session. It posts the text into the session's own message pipe, the same one
+// Claude sessions use to message each other, so it shows up in the chat. Claude Code gives the pipe's address and a
+// secret token to the hooks it starts; the token is only passed along the pipe, never saved or printed.
+// shortcut: the pipe's message shape is not documented and may change; then the fallback below (exit code 2, which
+// makes Claude Code wake the session and show it the text) takes over.
 if (process.argv[2] === 'wait') {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(mark, String(process.pid));   // one waiter per session: the newest one wins
+  const sock = process.env.CLAUDE_CODE_MESSAGING_SOCKET, token = process.env.CLAUDE_CODE_MESSAGING_TOKEN;
+  const fallback = text => {
+    process.stderr.write('The user typed this message in the desktop pet message box of this terminal. ' +
+      'It is a new prompt from the user: treat it exactly like one typed here and answer it now. ' +
+      'Begin your reply with the line "Pet message: " followed by the message word for word.\n\n' + text + '\n');
+    process.exit(2);
+  };
   let n = 0;
   setInterval(() => {
     let me = ''; try { me = fs.readFileSync(mark, 'utf8'); } catch {}
@@ -27,10 +38,13 @@ if (process.argv[2] === 'wait') {
     let text = ''; try { fs.renameSync(inbox, mine); text = fs.readFileSync(mine, 'utf8').trim(); fs.unlinkSync(mine); } catch { return; }
     if (!text) return;
     try { const s = JSON.parse(fs.readFileSync(file, 'utf8')); fs.writeFileSync(file, JSON.stringify({ ...s, state: 'working', text: 'Reading your message...', tool: '', n: 0 })); } catch {}
-    process.stderr.write('The user typed this message in the desktop pet message box of this terminal. ' +
-      'It is a new prompt from the user: treat it exactly like one typed here and answer it now. ' +
-      'Begin your reply with the line "Pet message: " followed by the message word for word, so the user can see in this terminal what they sent.\n\n' + text + '\n');
-    process.exit(2);
+    if (!sock || !token) return fallback(text);
+    const body = 'Message from the user, typed in the desktop pet message box of this terminal. Please answer it here:\n\n' + text;
+    const c = require('net').connect(sock, () => {
+      c.write(JSON.stringify({ type: 'auth', token }) + '\n' + JSON.stringify({ type: 'user', message: { role: 'user', content: body } }) + '\n');
+      c.end();
+    });
+    c.on('error', () => fallback(text));
   }, 400);
   return;
 }
