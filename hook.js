@@ -9,8 +9,31 @@ const dir = path.join(__dirname, 'sessions');
 const file = path.join(dir, d.session_id + '.json');
 // "pet off" lives in its own marker file, so status updates written at the same moment can never undo it.
 const offFile = path.join(dir, d.session_id + '.off');
+// Message box under the pet: the pet app adds lines to <id>.inbox; the waiter below hands them to Claude.
+const inbox = path.join(dir, d.session_id + '.inbox'), mark = path.join(dir, d.session_id + '.wait');
 const ev = d.hook_event_name;
-if (ev === 'SessionEnd') { for (const f of [file, offFile]) try { fs.unlinkSync(f); } catch {} process.exit(0); }
+
+// "node hook.js wait" (an asyncRewake hook on SessionStart and Stop): sits quietly in the background and, when a
+// message arrives, ends with exit code 2. Claude Code then wakes this session, even an idle one, and shows it the text.
+if (process.argv[2] === 'wait') {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(mark, String(process.pid));   // one waiter per session: the newest one wins
+  let n = 0;
+  setInterval(() => {
+    let me = ''; try { me = fs.readFileSync(mark, 'utf8'); } catch {}
+    if (me !== String(process.pid)) process.exit(0);          // a newer waiter took over, or the session ended
+    if (++n % 150 === 0) try { process.kill(process.ppid, 0); } catch { process.exit(0); }   // Claude is gone
+    const mine = inbox + '.' + process.pid;
+    let text = ''; try { fs.renameSync(inbox, mine); text = fs.readFileSync(mine, 'utf8').trim(); fs.unlinkSync(mine); } catch { return; }
+    if (!text) return;
+    try { const s = JSON.parse(fs.readFileSync(file, 'utf8')); fs.writeFileSync(file, JSON.stringify({ ...s, state: 'working', text: 'Reading your message...', tool: '', n: 0 })); } catch {}
+    process.stderr.write('The user typed this message in the desktop pet message box of this terminal. ' +
+      'It is a new prompt from the user: treat it exactly like one typed here and answer it now.\n\n' + text + '\n');
+    process.exit(2);
+  }, 400);
+  return;
+}
+if (ev === 'SessionEnd') { for (const f of [file, offFile, inbox, mark]) try { fs.unlinkSync(f); } catch {} process.exit(0); }
 
 fs.mkdirSync(dir, { recursive: true });
 let s = null;
@@ -77,7 +100,7 @@ if (d.tool_name === 'SendMessage' && i.to && i.message) {
   if (ev === 'PreToolUse') s.mail = { id: Date.now(), to: one(i.to), text: one(i.message), ok: null };
   else if (s.mail && s.mail.ok === null && /^PostToolUse/.test(ev)) s.mail.ok = ev === 'PostToolUse';
 }
-delete s.off;   // older versions kept it here
+delete s.off; delete s.prompt; delete s.pt;   // older versions kept these here
 fs.writeFileSync(file, JSON.stringify({ ...s, cwd: d.cwd || s.cwd || '', ...(sw ? {} : { state, text, tool, n, party }) }));
 
 // Start the pet app with the first session; it exits by itself if one is already running.

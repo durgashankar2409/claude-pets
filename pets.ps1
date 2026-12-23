@@ -82,7 +82,7 @@ $xaml = @'
     <Border Name="Menu" Background="#F51F1E1D" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="17" Padding="3"
             DockPanel.Dock="Bottom" HorizontalAlignment="Right" Margin="0,5,10,0" TextElement.FontFamily="Segoe MDL2 Assets" TextElement.Foreground="White" TextElement.FontSize="14">
       <StackPanel Orientation="Horizontal">
-        <Border Name="BtnType" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Open this terminal to type">
+        <Border Name="BtnType" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Write a message to this Claude">
           <TextBlock Text="&#xE70F;" HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
         <Border Name="Mic" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Hold and talk to this terminal, let go to send">
@@ -147,6 +147,19 @@ $xaml = @'
       <Image Name="Img"/>
     </Grid>
     </DockPanel>
+    <!-- Message box, opened by the pencil: type here and press Enter; the pet types it into its own terminal and sends it. -->
+    <Border Name="Say" Visibility="Collapsed" Background="#F51F1E1D" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="14" Padding="10,5" Margin="0,5,0,0" Cursor="IBeam">
+      <DockPanel>
+        <!-- Send button: the same as pressing Enter. -->
+        <Border Name="BtnSend" DockPanel.Dock="Right" Width="24" Height="24" CornerRadius="12" Background="#D97757" Margin="6,0,-5,0" Cursor="Hand" ToolTip="Send (Enter)">
+          <TextBlock Text="&#xE724;" FontFamily="Segoe MDL2 Assets" Foreground="White" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Grid>
+          <TextBlock Name="Hint" Text="Message this Claude" Foreground="#8A8A8A" FontSize="13" VerticalAlignment="Center" IsHitTestVisible="False"/>
+          <TextBox Name="Box" Background="Transparent" BorderThickness="0" Foreground="#F2F0EB" CaretBrush="#F2F0EB" FontSize="13" MaxLength="2000" VerticalAlignment="Center"/>
+        </Grid>
+      </DockPanel>
+    </Border>
   </StackPanel>
 </Window>
 '@
@@ -168,9 +181,10 @@ $script:acked = @{}   # session id -> id of the last message whose result was sh
 
 function Send-Rocket($from, $to, $name, $text) {
     $r = [Windows.Markup.XamlReader]::Parse($rocketXaml)
-    $x0 = $from.Left + 214; $y0 = $from.Top + $from.ActualHeight - 170
+    $at = { param($win) $win.Top + $win.FindName('Pet').TranslatePoint((New-Object Windows.Point(0, 0)), $win).Y - 24 }
+    $x0 = $from.Left + 214; $y0 = & $at $from
     # No pet for that session (pet off, or not a session on this laptop): the plane flies up and off the screen.
-    if ($to) { $x1 = $to.Left + 214; $y1 = $to.Top + $to.ActualHeight - 170 } else { $x1 = $x0; $y1 = -60 }
+    if ($to) { $x1 = $to.Left + 214; $y1 = & $at $to } else { $x1 = $x0; $y1 = -60 }
     $r.Left = $x0; $r.Top = $y0
     $dur = [TimeSpan]::FromSeconds(1.4)
     $A = 'Windows.Media.Animation'
@@ -251,6 +265,26 @@ function Send-Enter {
     $v.text = 'Sent.'
 }
 
+# Message box under a pet: the text is put in that session's own inbox file, and the session's waiter (hook.js wait)
+# hands it to Claude. No keys are pressed and no window is touched, so it always reaches the right terminal.
+# Opens or closes a pet's message box; the pencil stays lit while the box is open.
+function Set-Box($win, $open) {
+    $win.FindName('Say').Visibility = if ($open) { 'Visible' } else { 'Collapsed' }
+    $win.FindName('BtnType').Background = if ($open) { '#D97757' } else { 'Transparent' }
+}
+$script:sent = @{}   # pet window -> @{ file; at }: a message not yet picked up by its session
+function Send-Text($win, $box) {
+    $text = ($box.Text -replace '\s+', ' ').Trim()
+    if (!$text) { return }
+    $id = $script:pets.Keys | Where-Object { $script:pets[$_] -eq $win } | Select-Object -First 1
+    $file = Join-Path $dir "$id.inbox"
+    try { [IO.File]::AppendAllText($file, "$text`n") }   # the text stays in the box if it could not be saved
+    catch { $script:note[$win] = @{ text = 'I could not send that. Your text is still in the box.'; until = (Get-Date).AddSeconds(6) }; return }
+    $box.Text = ''
+    $script:sent[$win] = @{ file = $file; at = Get-Date }
+    $script:note[$win] = @{ text = 'Sending...'; until = (Get-Date).AddSeconds(8) }
+}
+
 function Sync-Pets {
     $live = @{}
     foreach ($f in Get-ChildItem $dir -Filter *.json -ErrorAction SilentlyContinue) {
@@ -287,7 +321,21 @@ function Sync-Pets {
             $w.FindName('Menu').Add_MouseEnter({ param($s) [W.U]::NoActivate((New-Object Windows.Interop.WindowInteropHelper ([Windows.Window]::GetWindow($s))).Handle, $true) })
             $w.FindName('Menu').Add_MouseLeave({ param($s) [W.U]::NoActivate((New-Object Windows.Interop.WindowInteropHelper ([Windows.Window]::GetWindow($s))).Handle, $false) })
             # Menu buttons. Handled = true so a button click does not also start a drag or a click on the pet.
-            $w.FindName('BtnType').Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true; Show-Terminal ([Windows.Window]::GetWindow($s)) })
+            # Pencil: open or close the message box, with the cursor already in it.
+            $w.FindName('BtnType').Add_MouseLeftButtonDown({ param($s, $e)
+                $e.Handled = $true
+                $win = [Windows.Window]::GetWindow($s)
+                $open = $win.FindName('Say').Visibility -ne 'Visible'
+                Set-Box $win $open
+                if (!$open) { return }
+                # The menu normally leaves the keyboard with the terminal; here the pet's own box needs it.
+                [W.U]::NoActivate((New-Object Windows.Interop.WindowInteropHelper $win).Handle, $false)
+                [void]$win.Activate(); [void]$win.FindName('Box').Focus()
+            })
+            $w.FindName('BtnSend').Add_MouseLeftButtonDown({ param($s, $e)
+                $e.Handled = $true
+                $win = [Windows.Window]::GetWindow($s); Send-Text $win $win.FindName('Box'); [void]$win.FindName('Box').Focus()
+            })
             $w.FindName('Mic').Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true; Start-Voice ([Windows.Window]::GetWindow($s)) })
             $w.FindName('BtnFold').Add_MouseLeftButtonDown({ param($s, $e)
                 $e.Handled = $true
@@ -303,6 +351,12 @@ function Sync-Pets {
                 $id = $script:pets.Keys | Where-Object { $script:pets[$_] -eq $win } | Select-Object -First 1
                 if ($id) { [void](New-Item -ItemType File -Force (Join-Path $dir "$id.off")) }
             })
+            # Message box. Sent on key UP, so your finger is off Enter before the terminal gets the keyboard.
+            $w.FindName('Box').Add_TextChanged({ param($s) [Windows.Window]::GetWindow($s).FindName('Hint').Visibility = if ($s.Text) { 'Collapsed' } else { 'Visible' } })
+            $w.FindName('Box').Add_KeyUp({ param($s, $e)
+                if ($e.Key -eq 'Return') { $e.Handled = $true; Send-Text ([Windows.Window]::GetWindow($s)) $s }
+                elseif ($e.Key -eq 'Escape') { Set-Box ([Windows.Window]::GetWindow($s)) $false }
+            })
             # Bubble grows upward: keep the pet's feet where they are when the text gets longer or shorter.
             $w.Add_SizeChanged({ param($win, $e)
                 if ($e.PreviousSize.Height -gt 0) { $win.Top -= $e.NewSize.Height - $e.PreviousSize.Height }
@@ -313,6 +367,13 @@ function Sync-Pets {
         }
         $w.Tag = $s
         $w.FindName('Proj').Text = $s.name
+        # A message typed in this pet's box: the inbox file disappears the moment the session's waiter takes it.
+        $p = $script:sent[$w]
+        if ($p) {
+            $msg = if (!(Test-Path $p.file)) { "$([char]0x2713) Delivered to this Claude" }
+                elseif (((Get-Date) - $p.at).TotalSeconds -gt 6) { 'Saved. This Claude will get it as soon as it finishes what it is doing.' }
+            if ($msg) { $script:sent.Remove($w); $script:note[$w] = @{ text = $msg; until = (Get-Date).AddSeconds(7) } }
+        }
         # A message this Claude sent to another Claude session: throw the plane once, then show the result once.
         $m = $s.mail
         if ($m) {

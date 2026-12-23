@@ -14,6 +14,8 @@ irm https://raw.githubusercontent.com/durgashankar2409/claude-pets/main/install.
 
 Then open a new Claude Code terminal. Its pet appears at the bottom right of your screen.
 
+**Update:** run the same command again. It replaces the files with the newest version.
+
 You need Windows 10 or 11, [Claude Code](https://claude.com/claude-code) and [Node.js](https://nodejs.org).
 
 ## What the pet does
@@ -23,6 +25,7 @@ You need Windows 10 or 11, [Claude Code](https://claude.com/claude-code) and [No
 - It turns **red** when that terminal needs your answer.
 - It throws confetti after a big task, and falls asleep when nothing happens for 5 minutes.
 - When one Claude session sends a message to another, a paper plane flies between their pets.
+- Message any Claude from its pet: the message goes to that exact session, whichever window or tab is showing.
 - The pet's name is the session's name. Change it with `/rename` in that terminal.
 - It uses zero tokens. Everything runs on your own computer.
 
@@ -30,6 +33,7 @@ You need Windows 10 or 11, [Claude Code](https://claude.com/claude-code) and [No
 
 | Do this | What happens |
 |---|---|
+| Pencil button under the pet | Opens a message box. Type, press Enter or the send icon, and that Claude gets your message, even if its terminal is hidden |
 | Click a pet | Its terminal window comes to the front |
 | Drag a pet | It walks to where you put it |
 | Right-click a pet | All pets close |

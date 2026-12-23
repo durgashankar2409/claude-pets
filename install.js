@@ -25,6 +25,9 @@ for (const [ev, async] of Object.entries(events)) {
   if (!remove) list.push({ hooks: [{ type: 'command', command: `node "${hook}"`, ...(async ? { async: true } : {}) }] });
   if (list.length) cfg.hooks[ev] = list; else delete cfg.hooks[ev];
 }
+// The waiter behind each pet's message box: started when a session opens and each time Claude finishes a reply.
+if (!remove) for (const ev of ['SessionStart', 'Stop'])
+  cfg.hooks[ev].push({ hooks: [{ type: 'command', command: `node "${hook}" wait`, asyncRewake: true, timeout: 86400 }] });
 if (!Object.keys(cfg.hooks).length) delete cfg.hooks;
 
 // "/pet on" and "/pet off": a tiny custom command, so the slash form reaches the hook instead of "unknown command".
