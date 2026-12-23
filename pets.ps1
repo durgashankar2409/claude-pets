@@ -12,6 +12,7 @@ Add-Type -Namespace W -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+[DllImport("kernel32.dll")] public static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
 [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
 public delegate bool Cb(IntPtr h, IntPtr l);
 [DllImport("user32.dll")] static extern bool EnumWindows(Cb cb, IntPtr l);
@@ -212,6 +213,7 @@ $script:fx = @{}
 $script:say = @{}
 $script:drag = $null; $script:lastX = 0; $script:face = 1
 $script:tick = 0
+$script:pose = @{}   # pet window -> the pose it was last drawn in
 
 # Voice: hold a pet's mic button and speak, exactly like holding the spacebar in that terminal (Claude Code's own voice
 # input, which needs internet). The pet holds Space down in the terminal for you; let go and it presses Enter.
@@ -285,19 +287,36 @@ function Send-Text($win, $box) {
     $script:note[$win] = @{ text = 'Sending...'; until = (Get-Date).AddSeconds(8) }
 }
 
+# Sync runs every second, so it stays cheap: a status file is parsed again only when it has changed, and the slow
+# facts (is the session alive, its name, its real window) are looked up every 5 seconds, not every second.
+$script:cache = @{}   # session id -> @{ stamp; s; i }
+$script:slow = @{}    # session id -> @{ pid; at; dead; hwnd; name }
 function Sync-Pets {
     $live = @{}
-    foreach ($f in Get-ChildItem $dir -Filter *.json -ErrorAction SilentlyContinue) {
-        try { $s = Get-Content $f.FullName -Raw | ConvertFrom-Json } catch { continue }   # half-written file: next pass
-        $dead = if ($s.pid) { !(Get-Process -Id $s.pid -ErrorAction SilentlyContinue) } else { $f.LastWriteTime -lt (Get-Date).AddHours(-12) }
-        $offFile = [IO.Path]::ChangeExtension($f.FullName, '.off')   # "pet off" typed in that terminal, or its X clicked
-        if ($dead) { Remove-Item $f.FullName, $offFile -ErrorAction SilentlyContinue; continue }
-        if ($s.hwnd) { $s.hwnd = [int64][W.U]::Real([IntPtr][int64]$s.hwnd) }   # the window to bring forward and type into
-        # The pet's name = the session's name in Claude Code (/rename changes it); the folder name until it has one.
-        $name = try { (Get-Content (Join-Path $env:USERPROFILE ".claude\sessions\$($s.pid).json") -Raw -ErrorAction Stop | ConvertFrom-Json).name } catch {}
-        if (!$name) { $name = Split-Path $s.cwd -Leaf }
-        $s | Add-Member name ([string]$name) -Force
-        if (!(Test-Path $offFile)) { $live[$f.BaseName] = $s }
+    $files = if ([IO.Directory]::Exists($dir)) { [IO.Directory]::GetFiles($dir, '*.json') } else { @() }
+    foreach ($f in $files) {
+        $id = [IO.Path]::GetFileNameWithoutExtension($f)
+        $stamp = [IO.File]::GetLastWriteTimeUtc($f)
+        $c = $script:cache[$id]
+        if (!$c -or $c.stamp -ne $stamp) {
+            try { $c = @{ stamp = $stamp; s = [IO.File]::ReadAllText($f) | ConvertFrom-Json } } catch { continue }   # half-written file: next pass
+            $script:cache[$id] = $c
+        }
+        $s = $c.s
+        $i = $script:slow[$id]
+        if (!$i -or $i.pid -ne $s.pid -or ((Get-Date) - $i.at).TotalSeconds -ge 5) {
+            # The pet's name = the session's name in Claude Code (/rename changes it); the folder name until it has one.
+            $name = try { ([IO.File]::ReadAllText((Join-Path $env:USERPROFILE ".claude\sessions\$($s.pid).json")) | ConvertFrom-Json).name } catch {}
+            if (!$name) { $name = Split-Path $s.cwd -Leaf }
+            $i = @{ pid = $s.pid; at = Get-Date; name = [string]$name
+                dead = if ($s.pid) { !(Get-Process -Id $s.pid -ErrorAction SilentlyContinue) } else { $stamp -lt [DateTime]::UtcNow.AddHours(-12) }
+                hwnd = if ($s.hwnd) { [int64][W.U]::Real([IntPtr][int64]$s.hwnd) } else { 0 } }   # the window to bring forward
+            $script:slow[$id] = $i
+        }
+        $offFile = [IO.Path]::ChangeExtension($f, '.off')   # "pet off" typed in that terminal, or its X clicked
+        if ($i.dead) { Remove-Item $f, $offFile -ErrorAction SilentlyContinue; $script:cache.Remove($id); $script:slow.Remove($id); continue }
+        if (![object]::ReferenceEquals($c.i, $i)) { $s | Add-Member name $i.name -Force; $s | Add-Member hwnd $i.hwnd -Force; $c.i = $i }
+        if (![IO.File]::Exists($offFile)) { $live[$id] = $s }
     }
     foreach ($id in @($script:pets.Keys)) { if (!$live.ContainsKey($id)) { $script:pets[$id].Close(); $script:pets.Remove($id) } }
     $n = 0
@@ -371,7 +390,12 @@ function Sync-Pets {
         $p = $script:sent[$w]
         if ($p) {
             $msg = if (!(Test-Path $p.file)) { "$([char]0x2713) Delivered to this Claude" }
-                elseif (((Get-Date) - $p.at).TotalSeconds -gt 6) { 'Saved. This Claude will get it as soon as it finishes what it is doing.' }
+                elseif (((Get-Date) - $p.at).TotalSeconds -gt 6) {
+                    # A session opened before the message box existed has no waiter until it finishes its next reply.
+                    $wp = try { [int][IO.File]::ReadAllText([IO.Path]::ChangeExtension($p.file, '.wait')) } catch { 0 }
+                    if ($s.state -ne 'working' -and !($wp -and (Get-Process -Id $wp -ErrorAction SilentlyContinue))) { 'Saved, but this Claude is not listening yet. Type anything once in its terminal; after that the box works every time.' }
+                    else { 'Saved. This Claude will get it as soon as it finishes what it is doing.' }
+                }
             if ($msg) { $script:sent.Remove($w); $script:note[$w] = @{ text = $msg; until = (Get-Date).AddSeconds(7) } }
         }
         # A message this Claude sent to another Claude session: throw the plane once, then show the result once.
@@ -396,7 +420,8 @@ function Sync-Pets {
             }
         }
         $dot = @{ working = '#E8926F'; done = '#4CAF50'; waiting = '#E5383B'; error = '#F5C518' }[[string]$s.state]
-        $w.FindName('Dot').Fill = if ($dot) { $dot } else { '#8A8A8A' }
+        if (!$dot) { $dot = '#8A8A8A' }
+        $d = $w.FindName('Dot'); if ($d.Tag -ne $dot) { $d.Fill = $dot; $d.Tag = $dot }
         $w.UpdateLayout()
         $n++
         if ($script:moved[$w]) { continue }
@@ -409,7 +434,9 @@ function Sync-Pets {
 $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(250)   # slow tick on purpose: keeps CPU near zero
 $timer.Add_Tick({
-    if ($script:tick % 4 -eq 0) { Sync-Pets }
+    # Sync once a second: every 4th tick normally, every tick when the timer has dropped to its 1-second rest pace.
+    if ($timer.Interval.TotalMilliseconds -ge 1000 -or $script:tick % 4 -eq 0) { Sync-Pets }
+    $rest = !$script:rockets.Count -and !$script:voice   # stays true only if every pet is asleep and nothing is moving
     if ($script:voice -and $script:voice.sendAt -and (Get-Date) -ge $script:voice.sendAt) { Send-Enter }
     $script:tick++
     # A plane that has landed: remove it, and the pet that caught it shows the message and hops.
@@ -432,15 +459,17 @@ $timer.Add_Tick({
         $over = $mine -or $note   # a note or the voice text replaces the status, and shows at once
         if ($note) { $txt = [string]$note.text }
         if ($script:voice -and $script:voice.win -eq $w) { $txt = [string]$script:voice.text }
-        $w.FindName('Mic').Background = if ($mine -and $script:voice.on) { '#E5383B' } else { 'Transparent' }
+        $mic = $w.FindName('Mic'); $bg = if ($mine -and $script:voice.on) { '#E5383B' } else { 'Transparent' }
+        if ($mic.Tag -ne $bg) { $mic.Background = $bg; $mic.Tag = $bg }   # set only on change: a new brush means a redraw
         $say = $script:say[$w]
         if (!$say -or $say.text -ne $txt) { $say = @{ text = $txt; n = $(if (!$over -and $state -in 'done', 'waiting') { 0 } else { $txt.Length }); since = Get-Date }; $script:say[$w] = $say }
         $asleep = $state -in 'idle', 'done' -and ((Get-Date) - $say.since).TotalMinutes -ge 5   # nothing new for 5 minutes
+        if (!$asleep) { $rest = $false }
         $talking = $say.n -lt $txt.Length
         if ($talking) { $say.n = [math]::Min($txt.Length, $say.n + 7) }
         $w.FindName('Txt').Text = $txt.Substring(0, $say.n)
         # working: laptop out, eyes down, hands tap in turn. done: both hands up. waiting: right hand waves.
-        $alt = $script:tick % 2
+        $alt = [math]::Floor($script:tick / 2) % 2   # hands and legs move twice a second: half the redraws of every tick
         $armL = 66; $armR = 66; $eye = 48; $eyeX = 0; $wink = $false; $flip = 1; $side = $false; $shake = 0; $prop = ''
         switch ($state) {
             'working' {
@@ -488,6 +517,13 @@ $timer.Add_Tick({
             if ($dx) { $script:face = [math]::Sign($dx) }
             $side = $true; $flip = $script:face; $bob = 4 * $alt; $armR = 60 + 6 * $alt; $eye = 48; $eyeX = 0
         }
+        # Redrawing a see-through window is the expensive part, so the pet is only touched when its pose really changed:
+        # a resting pet costs nothing between blinks.
+        $blink = $asleep -or $script:tick % 16 -eq 0
+        $key = "$state $armL $armR $eye $eyeX $wink $flip $side $shake $prop $bob $blink $party $walk " +
+            $(if ($prop -eq 'mag' -or $party -or $asleep -or $state -eq 'error') { $script:tick }) + ' ' + $(if ($walk -or $state -in 'working', 'error') { $alt })
+        if ($script:pose[$w] -eq $key) { continue }
+        $script:pose[$w] = $key
         $move = New-Object Windows.Media.TransformGroup
         $move.Children.Add((New-Object Windows.Media.ScaleTransform($flip, 1, 48, 48)))
         $move.Children.Add((New-Object Windows.Media.TranslateTransform($shake, - $bob)))
@@ -496,7 +532,6 @@ $timer.Add_Tick({
         # Red body = this terminal needs your answer.
         $fill = if ($state -eq 'waiting') { '#E5383B' } else { '#D97757' }
         foreach ($r in $w.FindName('Guy').Children) { if ($r.Name -notlike 'Eye*') { $r.Fill = $fill } }
-        $blink = $asleep -or $script:tick % 16 -eq 0
         $set = [Windows.Controls.Canvas]
         $show = { param($name, $on) $el = $w.FindName($name); $el.Visibility = if ($on) { 'Visible' } else { 'Collapsed' }; $el }
         [void](& $show 'Book' ($prop -eq 'book'))
@@ -519,6 +554,14 @@ $timer.Add_Tick({
         $w.FindName('LapSide').Visibility = if ($side -and !$walk) { 'Visible' } else { 'Collapsed' }
         foreach ($j in 0..3) { $w.FindName("Leg$($j + 1)").Height = if ($walk -and ($j + $alt) % 2) { 5 } else { 12 } }
         $w.FindName('Glow').Opacity = 1 - 0.5 * $alt
+    }
+    # All pets asleep (or none on screen): tick once a second instead of four times, and hand unused memory back to Windows.
+    if (!$script:drag) {
+        $ms = if ($rest) { 1000 } else { 250 }
+        if ($timer.Interval.TotalMilliseconds -ne $ms) {
+            $timer.Interval = [TimeSpan]::FromMilliseconds($ms)
+            if ($rest) { [GC]::Collect(); [void][W.U]::SetProcessWorkingSetSize([Diagnostics.Process]::GetCurrentProcess().Handle, [IntPtr]-1, [IntPtr]-1) }
+        }
     }
 })
 $timer.Start()

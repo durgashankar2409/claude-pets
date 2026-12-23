@@ -28,7 +28,8 @@ if (process.argv[2] === 'wait') {
     if (!text) return;
     try { const s = JSON.parse(fs.readFileSync(file, 'utf8')); fs.writeFileSync(file, JSON.stringify({ ...s, state: 'working', text: 'Reading your message...', tool: '', n: 0 })); } catch {}
     process.stderr.write('The user typed this message in the desktop pet message box of this terminal. ' +
-      'It is a new prompt from the user: treat it exactly like one typed here and answer it now.\n\n' + text + '\n');
+      'It is a new prompt from the user: treat it exactly like one typed here and answer it now. ' +
+      'Begin your reply with the line "Pet message: " followed by the message word for word, so the user can see in this terminal what they sent.\n\n' + text + '\n');
     process.exit(2);
   }, 400);
   return;
