@@ -1,0 +1,455 @@
+# Claude pets: one small desktop pet per live Claude Code session (status files in .\sessions, written by hook.js).
+# Left click a pet = bring its terminal to the front. Drag = move it. Right click = close all pets.
+# Type "pet off" / "pet on" in a Claude terminal to hide / show that terminal's pet.
+$mutex = New-Object Threading.Mutex($false, 'ClaudePets')
+if (!$mutex.WaitOne(0)) { exit }
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+Add-Type -Namespace W -Name U -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+public delegate bool Cb(IntPtr h, IntPtr l);
+[DllImport("user32.dll")] static extern bool EnumWindows(Cb cb, IntPtr l);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+[DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
+[DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int i, int v);
+// While on, clicking window h does not take the keyboard away from the app you were typing in.
+public static void NoActivate(IntPtr h, bool on) {
+    int s = GetWindowLong(h, -20);
+    SetWindowLong(h, -20, on ? s | 0x08000000 : s & ~0x08000000);
+}
+// The real app window of the program that owns "any": its biggest visible window that is not a tool or overlay window.
+// Needed because some apps (the ChatGPT app) also keep a see-through overlay window, and Windows may report that one first.
+public static IntPtr Real(IntPtr any) {
+    if (any == IntPtr.Zero) return any;
+    uint pid; GetWindowThreadProcessId(any, out pid);
+    IntPtr best = any; long area = 0;
+    EnumWindows((h, l) => {
+        uint p; GetWindowThreadProcessId(h, out p); RECT r;
+        if (p == pid && IsWindowVisible(h) && (GetWindowLong(h, -20) & 0x80) == 0 && GetWindowRect(h, out r)) {
+            long a = (long)(r.R - r.L) * (r.B - r.T);
+            if (a > area) { area = a; best = h; }
+        }
+        return true;
+    }, IntPtr.Zero);
+    return best;
+}
+'@
+
+$dir = Join-Path $PSScriptRoot 'sessions'
+$rows = @{ idle = 0; working = 1; done = 2; waiting = 3 }   # sprite.png: 4 rows (these states) x 6 frames each
+$cols = 6
+$frames = $null
+$spritePath = Join-Path $PSScriptRoot 'sprite.png'
+if (Test-Path $spritePath) {
+    $sheet = New-Object Windows.Media.Imaging.BitmapImage
+    $sheet.BeginInit(); $sheet.CacheOption = 'OnLoad'; $sheet.UriSource = [Uri]$spritePath; $sheet.EndInit()
+    $fw = [int][math]::Floor($sheet.PixelWidth / $cols); $fh = [int][math]::Floor($sheet.PixelHeight / 4)
+    $frames = foreach ($r in 0..3) {
+        , @(foreach ($c in 0..($cols - 1)) {
+            New-Object Windows.Media.Imaging.CroppedBitmap($sheet, (New-Object Windows.Int32Rect(($c * $fw), ($r * $fh), $fw, $fh)))
+        })
+    }
+}
+
+$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" WindowStyle="None" AllowsTransparency="True"
+        Background="Transparent" Topmost="True" ShowInTaskbar="False" ShowActivated="False" SizeToContent="Height" Width="300" Cursor="Hand"
+        FontFamily="Segoe UI">
+  <StackPanel Margin="8">
+    <StackPanel Name="Bub">
+    <Border Background="#F51F1E1D" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="12" Padding="11,8">
+      <Border.Effect><DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.35"/></Border.Effect>
+      <StackPanel>
+        <StackPanel Orientation="Horizontal">
+          <Ellipse Name="Dot" Width="8" Height="8" Margin="0,1,6,0"/>
+          <TextBlock Name="Proj" Foreground="#E8926F" FontWeight="SemiBold" FontSize="13" MaxWidth="230" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+        <TextBlock Name="Txt" Foreground="#F2F0EB" FontSize="15" LineHeight="21" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="147" Margin="0,4,0,0"/>
+      </StackPanel>
+    </Border>
+    <Path Data="M0,0 L16,0 L8,8 Z" Fill="#F51F1E1D" HorizontalAlignment="Right" Margin="0,-1,48,2"/>
+    </StackPanel>
+    <DockPanel>
+    <!-- Little menu under the pet: type in its terminal, talk to its terminal, hide or show the bubble. -->
+    <Border Name="Menu" Background="#F51F1E1D" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="17" Padding="3"
+            DockPanel.Dock="Bottom" HorizontalAlignment="Right" Margin="0,5,10,0" TextElement.FontFamily="Segoe MDL2 Assets" TextElement.Foreground="White" TextElement.FontSize="14">
+      <StackPanel Orientation="Horizontal">
+        <Border Name="BtnType" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Open this terminal to type">
+          <TextBlock Text="&#xE70F;" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Border Name="Mic" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Hold and talk to this terminal, let go to send">
+          <TextBlock Text="&#xE720;" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Border Name="BtnFold" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Hide or show the bubble">
+          <TextBlock Name="FoldIcon" Text="&#xE70D;" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+      </StackPanel>
+    </Border>
+    <Grid Name="Pet" Width="96" Height="96" HorizontalAlignment="Right" Margin="0,0,8,0">
+      <!-- Pixel pet on a 16x16 grid, 6px per cell: body, two arms, four legs, two eyes, and a laptop shown while working. -->
+      <Canvas Name="Blob" SnapsToDevicePixels="True" RenderOptions.EdgeMode="Aliased">
+        <Canvas Name="Guy">
+        <Rectangle Fill="#D97757" Canvas.Left="12" Canvas.Top="36" Width="72" Height="48"/>
+        <Rectangle Name="ArmL" Fill="#D97757" Canvas.Left="0" Canvas.Top="66" Width="12" Height="12"/>
+        <Rectangle Name="ArmR" Fill="#D97757" Canvas.Left="84" Canvas.Top="66" Width="12" Height="12"/>
+        <Rectangle Name="Leg1" Fill="#D97757" Canvas.Left="18" Canvas.Top="84" Width="6" Height="12"/>
+        <Rectangle Name="Leg2" Fill="#D97757" Canvas.Left="30" Canvas.Top="84" Width="6" Height="12"/>
+        <Rectangle Name="Leg3" Fill="#D97757" Canvas.Left="60" Canvas.Top="84" Width="6" Height="12"/>
+        <Rectangle Name="Leg4" Fill="#D97757" Canvas.Left="72" Canvas.Top="84" Width="6" Height="12"/>
+        <Rectangle Name="EyeL" Fill="Black" Canvas.Left="24" Canvas.Top="48" Width="6" Height="18"/>
+        <Rectangle Name="EyeR" Fill="Black" Canvas.Left="66" Canvas.Top="48" Width="6" Height="18"/>
+        </Canvas>
+        <!-- Laptop seen from the side: used when the pet turns sideways to type. -->
+        <Canvas Name="LapSide" Visibility="Collapsed">
+          <Rectangle Fill="#8E9299" Canvas.Left="66" Canvas.Top="78" Width="30" Height="6"/>
+          <Rectangle Fill="#C9CCD1" Canvas.Left="90" Canvas.Top="54" Width="6" Height="24"/>
+        </Canvas>
+        <!-- Props: book = reading files, magnifier = searching, sweat = a command failed, confetti = big task done, z = asleep. -->
+        <Canvas Name="Book" Visibility="Collapsed">
+          <Rectangle Fill="#F4F1EA" Canvas.Left="27" Canvas.Top="66" Width="42" Height="21"/>
+          <Rectangle Fill="#8E9299" Canvas.Left="46" Canvas.Top="66" Width="3" Height="21"/>
+          <Rectangle Fill="#B9B4A8" Canvas.Left="31" Canvas.Top="72" Width="12" Height="2"/>
+          <Rectangle Fill="#B9B4A8" Canvas.Left="31" Canvas.Top="78" Width="12" Height="2"/>
+          <Rectangle Fill="#B9B4A8" Canvas.Left="53" Canvas.Top="72" Width="12" Height="2"/>
+          <Rectangle Fill="#B9B4A8" Canvas.Left="53" Canvas.Top="78" Width="12" Height="2"/>
+        </Canvas>
+        <Canvas Name="Mag" Canvas.Top="56" Visibility="Collapsed">
+          <Rectangle Fill="#4A4E55" Canvas.Left="20" Canvas.Top="20" Width="5" Height="14">
+            <Rectangle.RenderTransform><RotateTransform Angle="-45"/></Rectangle.RenderTransform>
+          </Rectangle>
+          <Ellipse Stroke="#4A4E55" StrokeThickness="4" Fill="#88CFEAFF" Width="26" Height="26"/>
+        </Canvas>
+        <Rectangle Name="Sweat" Fill="#6EC6FF" Canvas.Left="82" Width="6" Height="9" Visibility="Collapsed"/>
+        <TextBlock Name="Zz" Text="z" FontWeight="Bold" FontSize="18" Foreground="#6B7280" Canvas.Left="80" Visibility="Collapsed"/>
+        <Canvas Name="Conf" Visibility="Collapsed">
+          <Rectangle Fill="#F5C518" Width="5" Height="5"/><Rectangle Fill="#4CAF50" Width="5" Height="5"/>
+          <Rectangle Fill="#3B82F6" Width="5" Height="5"/><Rectangle Fill="#E5383B" Width="5" Height="5"/>
+          <Rectangle Fill="#A855F7" Width="5" Height="5"/><Rectangle Fill="#F5C518" Width="5" Height="5"/>
+          <Rectangle Fill="#4CAF50" Width="5" Height="5"/><Rectangle Fill="#3B82F6" Width="5" Height="5"/>
+        </Canvas>
+        <Canvas Name="Lap" Visibility="Collapsed">
+          <Rectangle Fill="#C9CCD1" Canvas.Left="30" Canvas.Top="66" Width="36" Height="24"/>
+          <Rectangle Name="Glow" Fill="White" Canvas.Left="45" Canvas.Top="75" Width="6" Height="6"/>
+          <Rectangle Fill="#8E9299" Canvas.Left="24" Canvas.Top="90" Width="48" Height="6"/>
+        </Canvas>
+      </Canvas>
+      <Image Name="Img"/>
+    </Grid>
+    </DockPanel>
+  </StackPanel>
+</Window>
+'@
+
+# Paper plane: flies from one pet to another when its Claude sends a message to that Claude session.
+$rocketXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" WindowStyle="None" AllowsTransparency="True"
+        Background="Transparent" Topmost="True" ShowInTaskbar="False" ShowActivated="False" Width="44" Height="44" IsHitTestVisible="False">
+  <Canvas Name="Plane" Width="44" Height="44" RenderTransformOrigin="0.5,0.5">
+    <Path Fill="#F4F1EA" Stroke="#8E9299" StrokeThickness="1" Data="M2,20 L42,6 L30,38 L22,26 Z"/>
+    <Path Fill="#C9CCD1" Data="M22,26 L42,6 L24,34 Z"/>
+  </Canvas>
+</Window>
+'@
+$script:rockets = New-Object Collections.ArrayList
+$script:note = @{}    # pet window -> @{ text; until; hop }: a short line shown in the bubble instead of the status
+$script:seen = @{}    # session id -> id of the last message whose plane was launched
+$script:acked = @{}   # session id -> id of the last message whose result was shown
+
+function Send-Rocket($from, $to, $name, $text) {
+    $r = [Windows.Markup.XamlReader]::Parse($rocketXaml)
+    $x0 = $from.Left + 214; $y0 = $from.Top + $from.ActualHeight - 170
+    # No pet for that session (pet off, or not a session on this laptop): the plane flies up and off the screen.
+    if ($to) { $x1 = $to.Left + 214; $y1 = $to.Top + $to.ActualHeight - 170 } else { $x1 = $x0; $y1 = -60 }
+    $r.Left = $x0; $r.Top = $y0
+    $dur = [TimeSpan]::FromSeconds(1.4)
+    $A = 'Windows.Media.Animation'
+    $ay = New-Object "$A.DoubleAnimationUsingKeyFrames"; $ay.Duration = $dur
+    $up = New-Object "$A.QuadraticEase"; $up.EasingMode = 'EaseOut'
+    $down = New-Object "$A.QuadraticEase"; $down.EasingMode = 'EaseIn'
+    [void]$ay.KeyFrames.Add((New-Object "$A.EasingDoubleKeyFrame"(([math]::Min($y0, $y1) - 110), ([Windows.Media.Animation.KeyTime]::FromPercent(0.5)), $up)))
+    [void]$ay.KeyFrames.Add((New-Object "$A.EasingDoubleKeyFrame"($y1, ([Windows.Media.Animation.KeyTime]::FromPercent(1)), $down)))
+    # Nose up on the way up, down on the way down; mirrored when it flies to the left.
+    $rot = New-Object Windows.Media.RotateTransform(-25)
+    $tg = New-Object Windows.Media.TransformGroup
+    $tg.Children.Add($rot); $tg.Children.Add((New-Object Windows.Media.ScaleTransform($(if ($x1 -lt $x0) { -1 } else { 1 }), 1)))
+    $r.FindName('Plane').RenderTransform = $tg
+    $r.Tag = @{ from = $from; to = $to; name = $name; text = $text; at = (Get-Date).Add($dur) }
+    $r.Show()
+    $r.BeginAnimation([Windows.Window]::LeftProperty, (New-Object "$A.DoubleAnimation"($x0, $x1, $dur)))
+    $r.BeginAnimation([Windows.Window]::TopProperty, $ay)
+    $rot.BeginAnimation([Windows.Media.RotateTransform]::AngleProperty, (New-Object "$A.DoubleAnimation"(-25, 55, $dur)))
+    [void]$script:rockets.Add($r)
+}
+
+$script:pets = @{}
+$script:moved = @{}
+$script:fx = @{}
+$script:say = @{}
+$script:drag = $null; $script:lastX = 0; $script:face = 1
+$script:tick = 0
+
+# Voice: hold a pet's mic button and speak, exactly like holding the spacebar in that terminal (Claude Code's own voice
+# input, which needs internet). The pet holds Space down in the terminal for you; let go and it presses Enter.
+# shortcut: keys go wherever the cursor is inside the terminal's window; one window with many terminals = the active one gets them.
+$script:voice = $null   # @{ win; text; on; until; sendAt; start } while a pet is listening or showing a note
+$sendDelay = 2.5        # seconds between letting go and Enter, so Claude has time to write out what it heard
+$holdTimer = New-Object Windows.Threading.DispatcherTimer   # repeats Space the way a held key does
+$holdTimer.Interval = [TimeSpan]::FromMilliseconds(30)
+$holdTimer.Add_Tick({
+    $v = $script:voice
+    # Mouse button released (or 60 s passed, or the terminal lost the front): stop holding.
+    $front = [W.U]::GetForegroundWindow() -eq [IntPtr][int64]$v.win.Tag.hwnd
+    if (!$front -or [W.U]::GetAsyncKeyState(1) -ge 0 -or ((Get-Date) - $v.start).TotalSeconds -gt 60) { Stop-Voice; return }
+    [W.U]::keybd_event(0x20, 0, 0, [UIntPtr]::Zero)
+})
+
+function Show-Terminal($win) {
+    $h = [IntPtr][int64]$win.Tag.hwnd
+    if ([W.U]::GetForegroundWindow() -eq $h) { return }   # already in front: leave the keyboard where it is
+    if ($h -ne [IntPtr]::Zero) { if ([W.U]::IsIconic($h)) { [void][W.U]::ShowWindow($h, 9) }; [void][W.U]::SetForegroundWindow($h) }
+}
+
+function Start-Voice($win) {
+    $script:voice = @{ win = $win; text = 'Listening... let go when you finish.'; on = $true; until = $null; sendAt = $null; start = Get-Date }
+    Show-Terminal $win; Start-Sleep -Milliseconds 200
+    # Never press keys blind: only when the pet's terminal is the window in front.
+    if ([W.U]::GetForegroundWindow() -ne [IntPtr][int64]$win.Tag.hwnd) {
+        $script:voice.on = $false; $script:voice.until = (Get-Date).AddSeconds(5); $script:voice.text = 'I could not bring the terminal to the front.'
+        return
+    }
+    $holdTimer.Start()
+}
+
+function Stop-Voice {
+    $holdTimer.Stop()
+    [W.U]::keybd_event(0x20, 0, 2, [UIntPtr]::Zero)   # let go of Space
+    $v = $script:voice
+    $v.on = $false
+    # A quick tap is not speech: say how to use it and press nothing, so a stray click never sends your half-typed prompt.
+    if (((Get-Date) - $v.start).TotalSeconds -lt 0.8) { $v.text = 'Hold the mic while you speak, then let go.'; $v.until = (Get-Date).AddSeconds(4); return }
+    $v.text = 'Sending...'
+    $v.sendAt = (Get-Date).AddSeconds($sendDelay); $v.until = $v.sendAt.AddSeconds(3)
+}
+
+# Called from the main tick once the wait after letting go is over.
+function Send-Enter {
+    $v = $script:voice
+    $v.sendAt = $null
+    if ([W.U]::GetForegroundWindow() -ne [IntPtr][int64]$v.win.Tag.hwnd) { $v.text = 'The terminal is not in front, so I did not press Enter.'; return }
+    [W.U]::keybd_event(0x0D, 0, 0, [UIntPtr]::Zero); [W.U]::keybd_event(0x0D, 0, 2, [UIntPtr]::Zero)
+    $v.text = 'Sent.'
+}
+
+function Sync-Pets {
+    $live = @{}
+    foreach ($f in Get-ChildItem $dir -Filter *.json -ErrorAction SilentlyContinue) {
+        try { $s = Get-Content $f.FullName -Raw | ConvertFrom-Json } catch { continue }   # half-written file: next pass
+        $dead = if ($s.pid) { !(Get-Process -Id $s.pid -ErrorAction SilentlyContinue) } else { $f.LastWriteTime -lt (Get-Date).AddHours(-12) }
+        if ($dead) { Remove-Item $f.FullName -ErrorAction SilentlyContinue; continue }
+        if ($s.hwnd) { $s.hwnd = [int64][W.U]::Real([IntPtr][int64]$s.hwnd) }   # the window to bring forward and type into
+        # The pet's name = the session's name in Claude Code (/rename changes it); the folder name until it has one.
+        $name = try { (Get-Content (Join-Path $env:USERPROFILE ".claude\sessions\$($s.pid).json") -Raw -ErrorAction Stop | ConvertFrom-Json).name } catch {}
+        if (!$name) { $name = Split-Path $s.cwd -Leaf }
+        $s | Add-Member name ([string]$name) -Force
+        if (!$s.off) { $live[$f.BaseName] = $s }   # "pet off" typed in that terminal
+    }
+    foreach ($id in @($script:pets.Keys)) { if (!$live.ContainsKey($id)) { $script:pets[$id].Close(); $script:pets.Remove($id) } }
+    $n = 0
+    foreach ($id in ($live.Keys | Sort-Object)) {
+        $s = $live[$id]
+        $w = $script:pets[$id]
+        if (!$w) {
+            $w = [Windows.Markup.XamlReader]::Parse($xaml)
+            if ($frames) { $w.FindName('Blob').Visibility = 'Collapsed' }
+            $w.Add_MouseLeftButtonDown({ param($win)
+                $x = $win.Left; $y = $win.Top
+                # While you drag it the pet walks: faster tick for the legs, back to the slow tick after.
+                $script:drag = $win; $script:lastX = $x; $timer.Interval = [TimeSpan]::FromMilliseconds(110)
+                $win.DragMove()   # returns when the mouse is released
+                $script:drag = $null; $timer.Interval = [TimeSpan]::FromMilliseconds(250)
+                if ($win.Left -ne $x -or $win.Top -ne $y) { $script:moved[$win] = $true; return }   # dragged: stays where you put it
+                Show-Terminal $win
+            })
+            # While the mouse is over the menu, clicks do not steal the keyboard from the terminal you were typing in,
+            # so the mic's Space and Enter land exactly where your cursor already was.
+            $w.FindName('Menu').Add_MouseEnter({ param($s) [W.U]::NoActivate((New-Object Windows.Interop.WindowInteropHelper ([Windows.Window]::GetWindow($s))).Handle, $true) })
+            $w.FindName('Menu').Add_MouseLeave({ param($s) [W.U]::NoActivate((New-Object Windows.Interop.WindowInteropHelper ([Windows.Window]::GetWindow($s))).Handle, $false) })
+            # Menu buttons. Handled = true so a button click does not also start a drag or a click on the pet.
+            $w.FindName('BtnType').Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true; Show-Terminal ([Windows.Window]::GetWindow($s)) })
+            $w.FindName('Mic').Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true; Start-Voice ([Windows.Window]::GetWindow($s)) })
+            $w.FindName('BtnFold').Add_MouseLeftButtonDown({ param($s, $e)
+                $e.Handled = $true
+                $win = [Windows.Window]::GetWindow($s); $bub = $win.FindName('Bub')
+                $hide = $bub.Visibility -eq 'Visible'
+                $bub.Visibility = if ($hide) { 'Collapsed' } else { 'Visible' }
+                $win.FindName('FoldIcon').Text = if ($hide) { [string][char]0xE70E } else { [string][char]0xE70D }   # arrow up = show again
+            })
+            # Bubble grows upward: keep the pet's feet where they are when the text gets longer or shorter.
+            $w.Add_SizeChanged({ param($win, $e)
+                if ($e.PreviousSize.Height -gt 0) { $win.Top -= $e.NewSize.Height - $e.PreviousSize.Height }
+            })
+            $w.Add_MouseRightButtonUp({ [Windows.Application]::Current.Shutdown() })
+            $script:pets[$id] = $w
+            $w.Show()
+        }
+        $w.Tag = $s
+        $w.FindName('Proj').Text = $s.name
+        # A message this Claude sent to another Claude session: throw the plane once, then show the result once.
+        $m = $s.mail
+        if ($m) {
+            $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [int64]$m.id   # old ones are not replayed after a restart
+            $toName = ([string]$m.to) -replace ' \[\w+\]$'
+            if ($script:seen[$id] -ne $m.id) {
+                $script:seen[$id] = $m.id
+                if ($age -lt 15000) {
+                    $target = $script:pets.Values | Where-Object { $_ -ne $w -and $_.Tag.name -eq $toName } | Select-Object -First 1
+                    Send-Rocket $w $target $s.name ([string]$m.text)
+                    $script:note[$w] = @{ text = "Sending to $toName..."; until = (Get-Date).AddSeconds(8) }
+                }
+            }
+            $flying = $script:rockets | Where-Object { $_.Tag.from -eq $w }
+            if ($null -ne $m.ok -and !$flying -and $script:acked[$id] -ne $m.id) {
+                $script:acked[$id] = $m.id
+                if ($age -lt 60000) {
+                    $script:note[$w] = @{ text = $(if ($m.ok) { "$([char]0x2713) Delivered to $toName" } else { "Could not deliver to $toName" }); until = (Get-Date).AddSeconds(6) }
+                }
+            }
+        }
+        $dot = @{ working = '#E8926F'; done = '#4CAF50'; waiting = '#E5383B'; error = '#F5C518' }[[string]$s.state]
+        $w.FindName('Dot').Fill = if ($dot) { $dot } else { '#8A8A8A' }
+        $w.UpdateLayout()
+        $n++
+        if ($script:moved[$w]) { continue }
+        $area = [Windows.SystemParameters]::WorkArea
+        $w.Left = $area.Right - 305 * $n
+        $w.Top = $area.Bottom - $w.ActualHeight
+    }
+}
+
+$timer = New-Object Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromMilliseconds(250)   # slow tick on purpose: keeps CPU near zero
+$timer.Add_Tick({
+    if ($script:tick % 4 -eq 0) { Sync-Pets }
+    if ($script:voice -and $script:voice.sendAt -and (Get-Date) -ge $script:voice.sendAt) { Send-Enter }
+    $script:tick++
+    # A plane that has landed: remove it, and the pet that caught it shows the message and hops.
+    foreach ($r in @($script:rockets)) {
+        if ((Get-Date) -lt $r.Tag.at) { continue }
+        $r.Close(); $script:rockets.Remove($r)
+        if ($r.Tag.to) { $script:note[$r.Tag.to] = @{ text = "From $($r.Tag.name): $($r.Tag.text)"; until = (Get-Date).AddSeconds(10); hop = $true } }
+    }
+    foreach ($w in $script:pets.Values) {
+        $state = $w.Tag.state
+        if ($frames) { $w.FindName('Img').Source = $frames[[int]$rows[[string]$state]][$script:tick % $cols] }   # unknown state: idle row
+        $bob = if ($state -eq 'waiting' -and $script:tick % 4 -lt 2) { 6 } else { 0 }
+        # A finished reply is typed out a few letters per tick, like the pet is talking; other text shows at once.
+        $txt = [string]$w.Tag.text
+        # Voice: while this pet listens (and a few seconds after) the bubble shows what it hears; the mic is red while listening.
+        if ($script:voice -and $script:voice.until -and (Get-Date) -gt $script:voice.until) { $script:voice = $null }
+        $mine = $script:voice -and $script:voice.win -eq $w
+        $note = $script:note[$w]
+        if ($note -and (Get-Date) -gt $note.until) { $script:note.Remove($w); $note = $null }
+        if ($note) { $txt = [string]$note.text; $mine = $true }   # shown at once, like a voice note
+        if ($script:voice -and $script:voice.win -eq $w) { $txt = [string]$script:voice.text }
+        $w.FindName('Mic').Background = if ($mine -and $script:voice.on) { '#E5383B' } else { 'Transparent' }
+        $say = $script:say[$w]
+        if (!$say -or $say.text -ne $txt) { $say = @{ text = $txt; n = $(if (!$mine -and $state -in 'done', 'waiting') { 0 } else { $txt.Length }); since = Get-Date }; $script:say[$w] = $say }
+        $asleep = $state -in 'idle', 'done' -and ((Get-Date) - $say.since).TotalMinutes -ge 5   # nothing new for 5 minutes
+        $talking = $say.n -lt $txt.Length
+        if ($talking) { $say.n = [math]::Min($txt.Length, $say.n + 7) }
+        $w.FindName('Txt').Text = $txt.Substring(0, $say.n)
+        # working: laptop out, eyes down, hands tap in turn. done: both hands up. waiting: right hand waves.
+        $alt = $script:tick % 2
+        $armL = 66; $armR = 66; $eye = 48; $eyeX = 0; $wink = $false; $flip = 1; $side = $false; $shake = 0; $prop = ''
+        switch ($state) {
+            'working' {
+                $tool = [string]$w.Tag.tool
+                $prop = if ($tool -eq 'Read') { 'book' } elseif ($tool -match '^(Grep|Glob|WebSearch|WebFetch|ToolSearch)$') { 'mag' } else { '' }
+                if ($prop) {
+                    # Reading or searching: hands hold still, eyes scan left and right.
+                    $armL = 63; $armR = 63; $eye = if ($prop -eq 'book') { 54 } else { 48 }
+                    $eyeX = if ($script:tick % 8 -lt 4) { -6 } else { 6 }
+                    break
+                }
+                $armL = 66 - 6 * $alt; $armR = 60 + 6 * $alt; $eye = 54
+                # Work pose changes every ~7 seconds: front, sideways right, front, sideways left, thinking.
+                switch (('front', 'side', 'front', 'sideL', 'think')[[math]::Floor($script:tick / 28) % 5]) {
+                    'side'  { $side = $true }
+                    'sideL' { $side = $true; $flip = -1 }
+                    'think' { $armL = 66; $armR = 54; $eye = 45; $eyeX = if ($script:tick % 8 -lt 4) { -6 } else { 6 } }
+                }
+            }
+            'error'   { $armL = 48; $armR = 48; $shake = 6 * $alt - 3 }   # hands on head, body shakes
+            'done'    { if (!$asleep) { $armL = 54; $armR = 54 } }
+            'waiting' { $armR = 60 - 12 * $alt }
+        }
+        # Fun moves: when not busy, every ~7 seconds each pet plays one random move for 6 ticks.
+        $fx = $script:fx[$w]
+        if (!$fx -or $script:tick - $fx.t -ge 28) { $fx = @{ n = Get-Random 'jump', 'wink', 'dance', 'look', 'spin'; t = $script:tick }; $script:fx[$w] = $fx }
+        $k = $script:tick - $fx.t
+        $party = $talking -and $w.Tag.party   # a big task just finished
+        if ($party) { $bob = 8 * $alt; $armL = 48; $armR = 48 }
+        elseif ($talking) { $bob = 3 * $alt; $armR = 54 + 6 * $alt }   # little bounce and hand wave while it talks
+        elseif ($k -lt 6 -and !$asleep -and $state -in 'idle', 'done') {
+            switch ($fx.n) {
+                'jump'  { $bob = (0, 10, 16, 16, 10, 0)[$k]; $armL = 54; $armR = 54 }
+                'wink'  { $wink = $k -in 1..3; $armR = 54 }
+                'dance' { $armL = 66 - 12 * $alt; $armR = 54 + 12 * $alt; $bob = 4 * $alt }
+                'look'  { $eyeX = if ($k -lt 3) { -6 } else { 6 } }
+                'spin'  { $flip = (1, 0.5, -1, -1, 0.5, 1)[$k]; $bob = 4 }
+            }
+        }
+        if ($note -and $note.hop) { $bob = 10 * $alt; $armL = 48; $armR = 48 }   # caught a message: hands up, hopping
+        # Being dragged: turn to face the way it is moving, legs step in turn, arm swings, body bounces.
+        $walk = $script:drag -eq $w
+        if ($walk) {
+            $dx = $w.Left - $script:lastX; $script:lastX = $w.Left
+            if ($dx) { $script:face = [math]::Sign($dx) }
+            $side = $true; $flip = $script:face; $bob = 4 * $alt; $armR = 60 + 6 * $alt; $eye = 48; $eyeX = 0
+        }
+        $move = New-Object Windows.Media.TransformGroup
+        $move.Children.Add((New-Object Windows.Media.ScaleTransform($flip, 1, 48, 48)))
+        $move.Children.Add((New-Object Windows.Media.TranslateTransform($shake, - $bob)))
+        $w.FindName('Pet').RenderTransform = $move
+        if ($frames) { continue }
+        # Red body = this terminal needs your answer.
+        $fill = if ($state -eq 'waiting') { '#E5383B' } else { '#D97757' }
+        foreach ($r in $w.FindName('Guy').Children) { if ($r.Name -notlike 'Eye*') { $r.Fill = $fill } }
+        $blink = $asleep -or $script:tick % 16 -eq 0
+        $set = [Windows.Controls.Canvas]
+        $show = { param($name, $on) $el = $w.FindName($name); $el.Visibility = if ($on) { 'Visible' } else { 'Collapsed' }; $el }
+        [void](& $show 'Book' ($prop -eq 'book'))
+        $set::SetLeft((& $show 'Mag' ($prop -eq 'mag')), 20 + 8 * [math]::Abs($script:tick % 6 - 3))   # sweeps left and right
+        $set::SetTop((& $show 'Sweat' ($state -eq 'error')), 30 + 6 * ($script:tick % 4))             # drop runs down
+        $set::SetTop((& $show 'Zz' $asleep), 28 - 5 * ($script:tick % 4))                              # z floats up
+        foreach ($c in (& $show 'Conf' $party).Children) { $set::SetLeft($c, (Get-Random -Maximum 92)); $set::SetTop($c, (Get-Random -Minimum -24 -Maximum 50)) }
+        $set::SetTop($w.FindName('ArmL'), $armL); $set::SetTop($w.FindName('ArmR'), $armR)
+        # Sideways: body slides back to make room, far arm and far eye hide, near eye moves to the front edge.
+        $set::SetLeft($w.FindName('Guy'), $(if ($side) { -12 } else { 0 }))
+        $w.FindName('ArmL').Opacity = [int]!$side
+        $w.FindName('EyeL').Opacity = [int]!$side
+        foreach ($p in @('EyeL', 24, $blink), @('EyeR', $(if ($side) { 72 } else { 66 }), ($blink -or $wink))) {
+            $e = $w.FindName($p[0])
+            $e.Height = if ($p[2]) { 3 } else { 18 }
+            $set::SetLeft($e, $p[1] + $eyeX)
+            $set::SetTop($e, $(if ($p[2]) { $eye + 9 } else { $eye }))
+        }
+        $w.FindName('Lap').Visibility = if ($state -in 'working', 'error' -and !$side -and !$prop) { 'Visible' } else { 'Collapsed' }
+        $w.FindName('LapSide').Visibility = if ($side -and !$walk) { 'Visible' } else { 'Collapsed' }
+        foreach ($j in 0..3) { $w.FindName("Leg$($j + 1)").Height = if ($walk -and ($j + $alt) % 2) { 5 } else { 12 } }
+        $w.FindName('Glow').Opacity = 1 - 0.5 * $alt
+    }
+})
+$timer.Start()
+
+$app = New-Object Windows.Application
+$app.ShutdownMode = 'OnExplicitShutdown'
+[void]$app.Run()
