@@ -1,6 +1,6 @@
 # Claude pets: one small desktop pet per live Claude Code session (status files in .\sessions, written by hook.js).
 # Left click a pet = bring its terminal to the front. Drag = move it. Right click = close all pets.
-# Type "pet off" / "pet on" in a Claude terminal to hide / show that terminal's pet.
+# Type "pet off" / "pet on" in a Claude terminal to hide / show that terminal's pet. The X under a pet = pet off.
 $mutex = New-Object Threading.Mutex($false, 'ClaudePets')
 if (!$mutex.WaitOne(0)) { exit }
 
@@ -90,6 +90,9 @@ $xaml = @'
         </Border>
         <Border Name="BtnFold" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Hide or show the bubble">
           <TextBlock Name="FoldIcon" Text="&#xE70D;" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <Border Name="BtnOff" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Turn this pet off. Type: pet on (in its terminal) to bring it back">
+          <TextBlock Text="&#xE711;" HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
       </StackPanel>
     </Border>
@@ -253,13 +256,14 @@ function Sync-Pets {
     foreach ($f in Get-ChildItem $dir -Filter *.json -ErrorAction SilentlyContinue) {
         try { $s = Get-Content $f.FullName -Raw | ConvertFrom-Json } catch { continue }   # half-written file: next pass
         $dead = if ($s.pid) { !(Get-Process -Id $s.pid -ErrorAction SilentlyContinue) } else { $f.LastWriteTime -lt (Get-Date).AddHours(-12) }
-        if ($dead) { Remove-Item $f.FullName -ErrorAction SilentlyContinue; continue }
+        $offFile = [IO.Path]::ChangeExtension($f.FullName, '.off')   # "pet off" typed in that terminal, or its X clicked
+        if ($dead) { Remove-Item $f.FullName, $offFile -ErrorAction SilentlyContinue; continue }
         if ($s.hwnd) { $s.hwnd = [int64][W.U]::Real([IntPtr][int64]$s.hwnd) }   # the window to bring forward and type into
         # The pet's name = the session's name in Claude Code (/rename changes it); the folder name until it has one.
         $name = try { (Get-Content (Join-Path $env:USERPROFILE ".claude\sessions\$($s.pid).json") -Raw -ErrorAction Stop | ConvertFrom-Json).name } catch {}
         if (!$name) { $name = Split-Path $s.cwd -Leaf }
         $s | Add-Member name ([string]$name) -Force
-        if (!$s.off) { $live[$f.BaseName] = $s }   # "pet off" typed in that terminal
+        if (!(Test-Path $offFile)) { $live[$f.BaseName] = $s }
     }
     foreach ($id in @($script:pets.Keys)) { if (!$live.ContainsKey($id)) { $script:pets[$id].Close(); $script:pets.Remove($id) } }
     $n = 0
@@ -291,6 +295,13 @@ function Sync-Pets {
                 $hide = $bub.Visibility -eq 'Visible'
                 $bub.Visibility = if ($hide) { 'Collapsed' } else { 'Visible' }
                 $win.FindName('FoldIcon').Text = if ($hide) { [string][char]0xE70E } else { [string][char]0xE70D }   # arrow up = show again
+            })
+            # X button = the same as typing "pet off" in that terminal: leave an .off marker; the next sync removes the pet.
+            $w.FindName('BtnOff').Add_MouseLeftButtonDown({ param($s, $e)
+                $e.Handled = $true
+                $win = [Windows.Window]::GetWindow($s)
+                $id = $script:pets.Keys | Where-Object { $script:pets[$_] -eq $win } | Select-Object -First 1
+                if ($id) { [void](New-Item -ItemType File -Force (Join-Path $dir "$id.off")) }
             })
             # Bubble grows upward: keep the pet's feet where they are when the text gets longer or shorter.
             $w.Add_SizeChanged({ param($win, $e)
@@ -357,11 +368,12 @@ $timer.Add_Tick({
         $mine = $script:voice -and $script:voice.win -eq $w
         $note = $script:note[$w]
         if ($note -and (Get-Date) -gt $note.until) { $script:note.Remove($w); $note = $null }
-        if ($note) { $txt = [string]$note.text; $mine = $true }   # shown at once, like a voice note
+        $over = $mine -or $note   # a note or the voice text replaces the status, and shows at once
+        if ($note) { $txt = [string]$note.text }
         if ($script:voice -and $script:voice.win -eq $w) { $txt = [string]$script:voice.text }
         $w.FindName('Mic').Background = if ($mine -and $script:voice.on) { '#E5383B' } else { 'Transparent' }
         $say = $script:say[$w]
-        if (!$say -or $say.text -ne $txt) { $say = @{ text = $txt; n = $(if (!$mine -and $state -in 'done', 'waiting') { 0 } else { $txt.Length }); since = Get-Date }; $script:say[$w] = $say }
+        if (!$say -or $say.text -ne $txt) { $say = @{ text = $txt; n = $(if (!$over -and $state -in 'done', 'waiting') { 0 } else { $txt.Length }); since = Get-Date }; $script:say[$w] = $say }
         $asleep = $state -in 'idle', 'done' -and ((Get-Date) - $say.since).TotalMinutes -ge 5   # nothing new for 5 minutes
         $talking = $say.n -lt $txt.Length
         if ($talking) { $say.n = [math]::Min($txt.Length, $say.n + 7) }

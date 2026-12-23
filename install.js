@@ -27,6 +27,16 @@ for (const [ev, async] of Object.entries(events)) {
 }
 if (!Object.keys(cfg.hooks).length) delete cfg.hooks;
 
+// "/pet on" and "/pet off": a tiny custom command, so the slash form reaches the hook instead of "unknown command".
+// The command's whole prompt is "pet on" / "pet off", which the hook stops before Claude sees it.
+const cmdFile = path.join(os.homedir(), '.claude', 'commands', 'pet.md');
+const cmdText = '---\ndescription: Turn this terminal\'s desktop pet on or off (pet on / pet off)\nargument-hint: on | off\n---\npet $ARGUMENTS\n';
+const cmdOurs = !fs.existsSync(cmdFile) || fs.readFileSync(cmdFile, 'utf8').includes('desktop pet');
+if (cmdOurs) {   // never touch somebody else's /pet command
+  if (remove) { try { fs.unlinkSync(cmdFile); } catch {} }
+  else { fs.mkdirSync(path.dirname(cmdFile), { recursive: true }); fs.writeFileSync(cmdFile, cmdText); }
+}
+
 fs.mkdirSync(path.dirname(file), { recursive: true });
 fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + '\n');
 console.log(remove

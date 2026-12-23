@@ -7,8 +7,10 @@ if (!/^[\w-]+$/.test(d.session_id || '')) process.exit(0);
 
 const dir = path.join(__dirname, 'sessions');
 const file = path.join(dir, d.session_id + '.json');
+// "pet off" lives in its own marker file, so status updates written at the same moment can never undo it.
+const offFile = path.join(dir, d.session_id + '.off');
 const ev = d.hook_event_name;
-if (ev === 'SessionEnd') { try { fs.unlinkSync(file); } catch {} process.exit(0); }
+if (ev === 'SessionEnd') { for (const f of [file, offFile]) try { fs.unlinkSync(f); } catch {} process.exit(0); }
 
 fs.mkdirSync(dir, { recursive: true });
 let s = null;
@@ -18,7 +20,7 @@ s = s || {};
 
 // Find the Claude process (to know when the session dies) and the window it lives in (to focus on click).
 // shortcut: focuses the terminal window, not the tab inside it; upgrade if many tabs share one window.
-if (!s.hwnd && ev !== 'PreToolUse') {
+if (s.pid === undefined && ev !== 'PreToolUse') {
   const ps = `$p=${process.ppid};$c=0;$h=0;while($p){$w=Get-CimInstance Win32_Process -Filter "ProcessId=$p";if(!$w){break};` +
     `if(!$c -and $w.Name -match '^(claude|node)\\.exe$'){$c=$p};$g=Get-Process -Id $p -EA 0;` +
     `if($g -and $g.MainWindowHandle -ne 0){$h=[int64]$g.MainWindowHandle;break};$p=$w.ParentProcessId};"$c $h"`;
@@ -53,14 +55,16 @@ const [state, text] = {
   PostToolUse: ['working', keep[1]],   // a permission was answered: back to normal colour
   PostToolUseFailure: d.is_interrupt ? keep : ['error', one(`Oops, ${d.tool_name} failed. Trying again...`)],
   Notification: idleNote ? keep : ['waiting', one(d.message) || 'Needs you'],
-  Stop: [/\?$/.test(reply) ? 'waiting' : 'done', one(reply) || 'Done'],
+  // The reply is shown as plain talk: markdown marks (bold, code, headings, table bars) are dropped.
+  Stop: [/\?$/.test(reply) ? 'waiting' : 'done', one(reply.replace(/[*`#|]+|-{3,}/g, ' ')) || 'Done'],
 }[ev] || keep;
 
 // "pet off" / "pet on" typed as the whole prompt: switch this terminal's pet and stop the prompt before it reaches Claude.
 const sw = ev === 'UserPromptSubmit' && /^\s*\/?pet\s+(on|off)\s*$/i.exec(d.prompt || '');
 if (sw) {
-  s.off = sw[1].toLowerCase() === 'off';
-  console.log(JSON.stringify({ decision: 'block', reason: `Pet ${s.off ? 'off' : 'on'} for this terminal.` }));
+  const off = sw[1].toLowerCase() === 'off';
+  try { off ? fs.writeFileSync(offFile, '') : fs.unlinkSync(offFile); } catch {}
+  console.log(JSON.stringify({ decision: 'block', reason: `Pet ${off ? 'off' : 'on'} for this terminal.` }));
 }
 
 // tool = what Claude is using now (picks the prop: book, magnifier, laptop). n = tools used this turn; 5 or more = confetti at the end.
@@ -73,10 +77,11 @@ if (d.tool_name === 'SendMessage' && i.to && i.message) {
   if (ev === 'PreToolUse') s.mail = { id: Date.now(), to: one(i.to), text: one(i.message), ok: null };
   else if (s.mail && s.mail.ok === null && /^PostToolUse/.test(ev)) s.mail.ok = ev === 'PostToolUse';
 }
+delete s.off;   // older versions kept it here
 fs.writeFileSync(file, JSON.stringify({ ...s, cwd: d.cwd || s.cwd || '', ...(sw ? {} : { state, text, tool, n, party }) }));
 
 // Start the pet app with the first session; it exits by itself if one is already running.
-if (isNew || ev === 'SessionStart') {
+if (isNew || ev === 'SessionStart' || sw) {
   // Started through WMI so the app is not a child of this hook: Claude cleans up a hook's children when it ends.
   const cmd = `powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${path.join(__dirname, 'pets.ps1')}"`;
   try {

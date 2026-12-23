@@ -33,8 +33,9 @@ You need Windows 10 or 11, [Claude Code](https://claude.com/claude-code) and [No
 | Click a pet | Its terminal window comes to the front |
 | Drag a pet | It walks to where you put it |
 | Right-click a pet | All pets close |
-| Type `pet off` in a terminal | That terminal's pet hides |
-| Type `pet on` in a terminal | It comes back |
+| Type `pet off` (or `/pet off`) in a terminal | That terminal's pet hides |
+| Type `pet on` (or `/pet on`) in a terminal | It comes back |
+| X button under the pet | Same as `pet off` for that pet |
 | Arrow button under the pet | Hide or show the bubble |
 | Mic button under the pet | Experimental: hold to talk to that terminal |
 
