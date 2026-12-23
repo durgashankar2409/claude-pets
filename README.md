@@ -42,7 +42,7 @@ You need Windows 10 or 11, [Claude Code](https://claude.com/claude-code) and [No
 | Type `pet on` (or `/pet on`) in a terminal | It comes back |
 | X button under the pet | Same as `pet off` for that pet |
 | Arrow button under the pet | Hide or show the bubble |
-| Mic button under the pet | Experimental: hold to talk to that terminal |
+| Mic button under the pet | Click once and talk to that terminal (uses Claude Code's own voice input). It sends when you stop talking, press Enter or click the mic again |
 
 ## Remove
 

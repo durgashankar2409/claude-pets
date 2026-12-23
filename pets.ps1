@@ -21,6 +21,25 @@ public delegate bool Cb(IntPtr h, IntPtr l);
 [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
 [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
 [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr h, int i, int v);
+// How loud the microphone is right now, 0 to 1 (-1 = could not read it). Only reads the level: nothing is recorded.
+[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator {}
+[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMMDeviceEnumerator { int Skip(); [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice dev); }
+[Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMMDevice { [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o); }
+[Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioMeterInformation { [PreserveSig] int GetPeakValue(out float peak); }
+static IAudioMeterInformation meter;
+public static float MicLevel() {
+    try {
+        if (meter == null) {
+            IMMDevice d; object o; Guid iid = typeof(IAudioMeterInformation).GUID;
+            if (((IMMDeviceEnumerator)new MMDeviceEnumerator()).GetDefaultAudioEndpoint(1, 0, out d) != 0 || d.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) return -1;
+            meter = (IAudioMeterInformation)o;
+        }
+        float p; return meter.GetPeakValue(out p) == 0 ? p : -1;
+    } catch { meter = null; return -1; }
+}
 // While on, clicking window h does not take the keyboard away from the app you were typing in.
 public static void NoActivate(IntPtr h, bool on) {
     int s = GetWindowLong(h, -20);
@@ -86,7 +105,7 @@ $xaml = @'
         <Border Name="BtnType" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Write a message to this Claude">
           <TextBlock Text="&#xE70F;" HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
-        <Border Name="Mic" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Hold and talk to this terminal, let go to send">
+        <Border Name="Mic" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Click and talk to this terminal. Click again, press Enter or stop talking to send">
           <TextBlock Text="&#xE720;" HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
         <Border Name="BtnFold" Width="28" Height="28" CornerRadius="14" Background="Transparent" ToolTip="Hide or show the bubble">
@@ -219,18 +238,25 @@ $script:drag = $null; $script:lastX = 0; $script:face = 1
 $script:tick = 0
 $script:pose = @{}   # pet window -> the pose it was last drawn in
 
-# Voice: hold a pet's mic button and speak, exactly like holding the spacebar in that terminal (Claude Code's own voice
-# input, which needs internet). The pet holds Space down in the terminal for you; let go and it presses Enter.
+# Voice: click a pet's mic and speak. The pet holds Space down in that terminal for you, exactly like holding the
+# spacebar there (Claude Code's own voice input, which needs internet). It stops and presses Enter when you click the
+# mic again, press Enter, or stop talking for a moment.
 # shortcut: keys go wherever the cursor is inside the terminal's window; one window with many terminals = the active one gets them.
-$script:voice = $null   # @{ win; text; on; until; sendAt; start } while a pet is listening or showing a note
+$script:voice = $null   # @{ win; text; on; until; sendAt; start; heard } while a pet is listening or showing a note
+# shortcut: one loudness line for every microphone, and only once speech was heard; a noisy room never switches off
+# by itself (click or Enter still does). Measure the room's own quiet level if that becomes a problem.
+$loud = 0.04            # microphone level that counts as speech
+$quietFor = 2.5         # seconds without speech, after some speech, that switch the mic off
 $sendDelay = 2.5        # seconds between letting go and Enter, so Claude has time to write out what it heard
 $holdTimer = New-Object Windows.Threading.DispatcherTimer   # repeats Space the way a held key does
 $holdTimer.Interval = [TimeSpan]::FromMilliseconds(30)
 $holdTimer.Add_Tick({
     $v = $script:voice
-    # Mouse button released (or 60 s passed, or the terminal lost the front): stop holding.
+    if ([W.U]::MicLevel() -gt $loud) { $v.heard = Get-Date }
+    # Stop when: you press Enter, you went quiet after speaking, 60 s passed, or the terminal lost the front.
     $front = [W.U]::GetForegroundWindow() -eq [IntPtr][int64]$v.win.Tag.hwnd
-    if (!$front -or [W.U]::GetAsyncKeyState(1) -ge 0 -or ((Get-Date) - $v.start).TotalSeconds -gt 60) { Stop-Voice; return }
+    $quiet = $v.heard -and ((Get-Date) - $v.heard).TotalSeconds -gt $quietFor
+    if (!$front -or $quiet -or [W.U]::GetAsyncKeyState(0x0D) -lt 0 -or ((Get-Date) - $v.start).TotalSeconds -gt 60) { Stop-Voice; return }
     [W.U]::keybd_event(0x20, 0, 0, [UIntPtr]::Zero)
 })
 
@@ -241,7 +267,8 @@ function Show-Terminal($win) {
 }
 
 function Start-Voice($win) {
-    $script:voice = @{ win = $win; text = 'Listening... let go when you finish.'; on = $true; until = $null; sendAt = $null; start = Get-Date }
+    if ($script:voice -and $script:voice.on) { Stop-Voice; return }   # second click on a mic = off
+    $script:voice = @{ win = $win; text = 'Listening... stop talking, press Enter or click the mic to send.'; on = $true; until = $null; sendAt = $null; start = Get-Date; heard = $null }
     Show-Terminal $win; Start-Sleep -Milliseconds 200
     # Never press keys blind: only when the pet's terminal is the window in front.
     if ([W.U]::GetForegroundWindow() -ne [IntPtr][int64]$win.Tag.hwnd) {
@@ -256,8 +283,8 @@ function Stop-Voice {
     [W.U]::keybd_event(0x20, 0, 2, [UIntPtr]::Zero)   # let go of Space
     $v = $script:voice
     $v.on = $false
-    # A quick tap is not speech: say how to use it and press nothing, so a stray click never sends your half-typed prompt.
-    if (((Get-Date) - $v.start).TotalSeconds -lt 0.8) { $v.text = 'Hold the mic while you speak, then let go.'; $v.until = (Get-Date).AddSeconds(4); return }
+    # Off again within a moment is a double click, not speech: press nothing, so it never sends your half-typed prompt.
+    if (((Get-Date) - $v.start).TotalSeconds -lt 0.8) { $v.text = 'Mic off. Click the mic once, then speak.'; $v.until = (Get-Date).AddSeconds(4); return }
     $v.text = 'Sending...'
     $v.sendAt = (Get-Date).AddSeconds($sendDelay); $v.until = $v.sendAt.AddSeconds(3)
 }
