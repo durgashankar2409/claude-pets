@@ -34,6 +34,7 @@ You need Windows 10 or 11, [Claude Code](https://claude.com/claude-code) and [No
 | Do this | What happens |
 |---|---|
 | Pencil button under the pet | Opens a message box. Type, press Enter or the send icon, and that Claude gets your message, even if its terminal is hidden |
+| "To" chip in the message box | Click it to pick another pet. Your message goes straight to that Claude and a paper plane flies there |
 | Click a pet | Its terminal window comes to the front |
 | Drag a pet | It walks to where you put it |
 | Right-click a pet | All pets close |

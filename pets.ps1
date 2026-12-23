@@ -151,12 +151,16 @@ $xaml = @'
     <!-- Message box, opened by the pencil: type here and press Enter; the pet types it into its own terminal and sends it. -->
     <Border Name="Say" Visibility="Collapsed" Background="#F51F1E1D" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="14" Padding="10,5" Margin="0,5,0,0" Cursor="IBeam">
       <DockPanel>
+        <!-- Who gets the message: this pet's own Claude, or straight to another pet's Claude (click to change). -->
+        <Border Name="BtnTo" DockPanel.Dock="Left" CornerRadius="9" Background="#33FFFFFF" Padding="7,2" Margin="-4,0,6,0" Cursor="Hand" VerticalAlignment="Center" ToolTip="Who gets this message. Click to change">
+          <TextBlock Name="ToTxt" Text="To: this Claude" Foreground="#F2F0EB" FontSize="11" MaxWidth="100" TextTrimming="CharacterEllipsis"/>
+        </Border>
         <!-- Send button: the same as pressing Enter. -->
         <Border Name="BtnSend" DockPanel.Dock="Right" Width="24" Height="24" CornerRadius="12" Background="#D97757" Margin="6,0,-5,0" Cursor="Hand" ToolTip="Send (Enter)">
           <TextBlock Text="&#xE724;" FontFamily="Segoe MDL2 Assets" Foreground="White" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Border>
         <Grid>
-          <TextBlock Name="Hint" Text="Message this Claude" Foreground="#8A8A8A" FontSize="13" VerticalAlignment="Center" IsHitTestVisible="False"/>
+          <TextBlock Name="Hint" Text="Message" Foreground="#8A8A8A" FontSize="13" VerticalAlignment="Center" IsHitTestVisible="False"/>
           <TextBox Name="Box" Background="Transparent" BorderThickness="0" Foreground="#F2F0EB" CaretBrush="#F2F0EB" FontSize="13" MaxLength="2000" VerticalAlignment="Center"/>
         </Grid>
       </DockPanel>
@@ -274,17 +278,33 @@ function Set-Box($win, $open) {
     $win.FindName('Say').Visibility = if ($open) { 'Visible' } else { 'Collapsed' }
     $win.FindName('BtnType').Background = if ($open) { '#D97757' } else { 'Transparent' }
 }
-$script:sent = @{}   # pet window -> @{ file; at }: a message not yet picked up by its session
+$script:sent = @{}     # pet window -> @{ file; at; tid; who }: a message not yet picked up by its session
+$script:target = @{}   # pet window -> session id its box sends to; nothing = the pet's own Claude
+function Get-PetId($win) { $script:pets.Keys | Where-Object { $script:pets[$_] -eq $win } | Select-Object -First 1 }
+function Show-Target($win) {
+    $t = $script:pets[[string]$script:target[$win]]
+    $win.FindName('ToTxt').Text = if ($t) { "To: $($t.Tag.name)" } else { 'To: this Claude' }
+}
+# A message can go straight to another pet's Claude: no Claude in between has to read it and pass it on,
+# so it arrives at once and costs no tokens on the way. The plane flies from this pet to that one.
 function Send-Text($win, $box) {
     $text = ($box.Text -replace '\s+', ' ').Trim()
     if (!$text) { return }
-    $id = $script:pets.Keys | Where-Object { $script:pets[$_] -eq $win } | Select-Object -First 1
-    $file = Join-Path $dir "$id.inbox"
+    $id = Get-PetId $win
+    $tid = $script:target[$win]
+    if ($tid -and !$script:pets[$tid]) {   # that pet was closed meanwhile: back to this Claude, text stays in the box
+        $script:target.Remove($win); Show-Target $win
+        $script:note[$win] = @{ text = 'That pet is gone. Your text is still in the box.'; until = (Get-Date).AddSeconds(6) }; return
+    }
+    if (!$tid) { $tid = $id }
+    $file = Join-Path $dir "$tid.inbox"
     try { [IO.File]::AppendAllText($file, "$text`n") }   # the text stays in the box if it could not be saved
     catch { $script:note[$win] = @{ text = 'I could not send that. Your text is still in the box.'; until = (Get-Date).AddSeconds(6) }; return }
     $box.Text = ''
-    $script:sent[$win] = @{ file = $file; at = Get-Date }
-    $script:note[$win] = @{ text = 'Sending...'; until = (Get-Date).AddSeconds(8) }
+    $who = if ($tid -eq $id) { 'this Claude' } else { [string]$script:pets[$tid].Tag.name }
+    $script:sent[$win] = @{ file = $file; at = Get-Date; tid = $tid; who = $who }
+    if ($tid -ne $id) { Send-Rocket $win $script:pets[$tid] 'you' $text }
+    $script:note[$win] = @{ text = "Sending to $who..."; until = (Get-Date).AddSeconds(8) }
 }
 
 # Sync runs every second, so it stays cheap: a status file is parsed again only when it has changed, and the slow
@@ -351,6 +371,14 @@ function Sync-Pets {
                 [W.U]::NoActivate((New-Object Windows.Interop.WindowInteropHelper $win).Handle, $false)
                 [void]$win.Activate(); [void]$win.FindName('Box').Focus()
             })
+            # "To" chip: each click moves to the next pet, then back to this pet's own Claude.
+            $w.FindName('BtnTo').Add_MouseLeftButtonDown({ param($s, $e)
+                $e.Handled = $true
+                $win = [Windows.Window]::GetWindow($s); $me = Get-PetId $win
+                $ids = @($null) + @($script:pets.Keys | Sort-Object | Where-Object { $_ -ne $me })
+                $script:target[$win] = $ids[([array]::IndexOf($ids, $script:target[$win]) + 1) % $ids.Count]
+                Show-Target $win; [void]$win.FindName('Box').Focus()
+            })
             $w.FindName('BtnSend').Add_MouseLeftButtonDown({ param($s, $e)
                 $e.Handled = $true
                 $win = [Windows.Window]::GetWindow($s); Send-Text $win $win.FindName('Box'); [void]$win.FindName('Box').Focus()
@@ -388,13 +416,14 @@ function Sync-Pets {
         $w.FindName('Proj').Text = $s.name
         # A message typed in this pet's box: the inbox file disappears the moment the session's waiter takes it.
         $p = $script:sent[$w]
-        if ($p) {
-            $msg = if (!(Test-Path $p.file)) { "$([char]0x2713) Delivered to this Claude" }
+        if ($p -and !($script:rockets | Where-Object { $_.Tag.from -eq $w })) {   # while its plane is in the air, wait
+            $msg = if (!(Test-Path $p.file)) { "$([char]0x2713) Delivered to $($p.who)" }
                 elseif (((Get-Date) - $p.at).TotalSeconds -gt 6) {
                     # A session opened before the message box existed has no waiter until it finishes its next reply.
                     $wp = try { [int][IO.File]::ReadAllText([IO.Path]::ChangeExtension($p.file, '.wait')) } catch { 0 }
-                    if ($s.state -ne 'working' -and !($wp -and (Get-Process -Id $wp -ErrorAction SilentlyContinue))) { 'Saved, but this Claude is not listening yet. Type anything once in its terminal; after that the box works every time.' }
-                    else { 'Saved. This Claude will get it as soon as it finishes what it is doing.' }
+                    $t = $script:pets[[string]$p.tid]
+                    if (!($t -and $t.Tag.state -eq 'working') -and !($wp -and (Get-Process -Id $wp -ErrorAction SilentlyContinue))) { "Saved, but $($p.who) is not listening yet. Type anything once in its terminal; after that it works every time." }
+                    else { "Saved. $($p.who) will get it as soon as it finishes what it is doing." }
                 }
             if ($msg) { $script:sent.Remove($w); $script:note[$w] = @{ text = $msg; until = (Get-Date).AddSeconds(7) } }
         }

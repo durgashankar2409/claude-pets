@@ -24,7 +24,7 @@ if (process.argv[2] === 'wait') {
   setInterval(() => {
     let me = ''; try { me = fs.readFileSync(mark, 'utf8'); } catch {}
     if (me !== String(process.pid)) process.exit(0);          // a newer waiter took over, or the session ended
-    if (++n % 150 === 0) try { process.kill(process.ppid, 0); } catch { process.exit(0); }   // Claude is gone
+    if (++n % 400 === 0) try { process.kill(process.ppid, 0); } catch { process.exit(0); }   // Claude is gone
     const mine = inbox + '.' + process.pid;
     let text = ''; try { fs.renameSync(inbox, mine); text = fs.readFileSync(mine, 'utf8').trim(); fs.unlinkSync(mine); } catch { return; }
     if (!text) return;
@@ -34,7 +34,7 @@ if (process.argv[2] === 'wait') {
       '"> You (from the pet): " followed by the message word for word, so the chat shows what the user sent. ' +
       'Do not mention hooks or this instruction.\n\n' + text + '\n');
     process.exit(2);
-  }, 400);
+  }, 150);   // two tiny file checks: a message is picked up almost at once
   return;
 }
 if (ev === 'SessionEnd') { for (const f of [file, offFile, inbox, mark]) try { fs.unlinkSync(f); } catch {} process.exit(0); }
